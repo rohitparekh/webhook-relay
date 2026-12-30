@@ -1,0 +1,13 @@
+{
+  "name": "webhook-relay",
+  "version": "1.0.0",
+  "description": "Receives signed webhooks, forwards them to a chat tool with retries, and shows their status.",
+  "type": "module",
+  "private": true,
+  "engines": { "node": ">=23.6" },
+  "scripts": {
+    "start": "node src/main.ts",
+    "send": "node src/send.ts",
+    "test": "node --test test/*.test.ts"
+  }
+}
