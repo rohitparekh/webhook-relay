@@ -1,22 +1,16 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-
-export type Status = "pending" | "delivered" | "failed";
-
-export interface StoredRequest {
-  id: string;
-  title: string;
-  requester: string;
-  receivedAt: string;
-  status: Status;
-  attempts: number;
-}
+import { triage } from "./agent.ts";
+import { renderDashboard } from "./dashboard.ts";
+import type { LlmConfig } from "./llm.ts";
+import { embed, textOf } from "./search.ts";
+import { load, save, type StoredRequest } from "./store.ts";
 
 export interface Options {
   secret: string;
   notifyUrl: string;
   dataFile: string;
+  llm?: LlmConfig;
   retryDelayMs?: number;
 }
 
@@ -31,20 +25,6 @@ function isValidSignature(secret: string, body: string, given: string): boolean 
   const expected = Buffer.from(sign(secret, body));
   const actual = Buffer.from(given);
   return expected.length === actual.length && timingSafeEqual(expected, actual);
-}
-
-function escapeHtml(text: string): string {
-  const entities: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
-  return text.replace(/[&<>"']/g, (c) => entities[c]);
-}
-
-function renderDashboard(items: StoredRequest[]): string {
-  const rows = items
-    .map((r) => `<tr><td>${escapeHtml(r.title)}</td><td>${escapeHtml(r.requester)}</td><td>${r.status}</td><td>${r.attempts}</td><td>${r.receivedAt}</td></tr>`)
-    .join("");
-  return `<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>Webhook relay</title>
-<style>body{font-family:system-ui;margin:2rem}table{border-collapse:collapse}td,th{border:1px solid #ccc;padding:.4rem .8rem;text-align:left}</style>
-<h1>Requests</h1><table><tr><th>Title</th><th>Requester</th><th>Status</th><th>Attempts</th><th>Received</th></tr>${rows}</table>`;
 }
 
 async function readBody(req: IncomingMessage): Promise<string | null> {
@@ -62,34 +42,52 @@ function send(res: ServerResponse, code: number, body: unknown): void {
   res.end(JSON.stringify(body));
 }
 
-export function createApp({ secret, notifyUrl, dataFile, retryDelayMs = 1000 }: Options) {
-  const items: StoredRequest[] = existsSync(dataFile) ? JSON.parse(readFileSync(dataFile, "utf8")) : [];
-  const save = () => writeFileSync(dataFile, JSON.stringify(items, null, 2));
+export function createApp({ secret, notifyUrl, dataFile, llm, retryDelayMs = 1000 }: Options) {
+  const items = load(dataFile);
+  const persist = () => save(dataFile, items);
+
+  // A restart loses work in progress, so hand those requests back to a person.
+  for (const item of items) {
+    if (item.status === "triaging") item.status = "review";
+    if (item.status === "sending") item.status = "failed";
+  }
+
+  async function runTriage(item: StoredRequest): Promise<void> {
+    try {
+      if (!llm) throw new Error("No model configured");
+      if (llm.embedModel) item.embedding = await embed(llm, textOf(item));
+      item.triage = await triage(llm, item, items.filter((r) => r !== item));
+    } catch (error) {
+      item.triageError = (error as Error).message;
+    }
+    item.status = "review";
+    persist();
+  }
 
   // Retries with a growing delay, then marks the request as failed.
-  async function forward(item: StoredRequest): Promise<void> {
+  async function deliver(item: StoredRequest): Promise<void> {
     while (item.attempts < MAX_ATTEMPTS) {
       item.attempts++;
       try {
         const response = await fetch(notifyUrl, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ text: `New request from ${item.requester}: ${item.title}` }),
+          body: JSON.stringify({ text: `Reply to ${item.requester} about "${item.title}": ${item.reply}` }),
           signal: AbortSignal.timeout(5000),
         });
         if (response.ok) {
           item.status = "delivered";
-          save();
+          persist();
           return;
         }
       } catch {
         // A network error is retried like a non-2xx response.
       }
-      save();
+      persist();
       if (item.attempts < MAX_ATTEMPTS) await new Promise((r) => setTimeout(r, retryDelayMs * item.attempts));
     }
     item.status = "failed";
-    save();
+    persist();
   }
 
   async function receive(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -102,36 +100,67 @@ export function createApp({ secret, notifyUrl, dataFile, retryDelayMs = 1000 }: 
 
     const id = String(req.headers["x-delivery-id"] ?? "");
     if (!id) return send(res, 400, { error: "Missing x-delivery-id header" });
-    // Senders retry webhooks, so a repeated delivery must not notify twice.
+    // Senders retry webhooks, so a repeated delivery must not create a second request.
     if (items.some((r) => r.id === id)) return send(res, 200, { duplicate: true });
 
-    let payload: { title?: unknown; requester?: unknown };
+    let payload: { title?: unknown; requester?: unknown; description?: unknown };
     try {
       payload = JSON.parse(body) ?? {};
     } catch {
       return send(res, 400, { error: "Body is not valid JSON" });
     }
-    const { title, requester } = payload;
-    if (typeof title !== "string" || !title || typeof requester !== "string" || !requester) {
+    const { title, requester, description = "" } = payload;
+    if (typeof title !== "string" || !title || typeof requester !== "string" || !requester || typeof description !== "string") {
       return send(res, 400, { error: "title and requester are required strings" });
     }
 
-    const item: StoredRequest = { id, title, requester, receivedAt: new Date().toISOString(), status: "pending", attempts: 0 };
+    const item: StoredRequest = { id, title, requester, description, receivedAt: new Date().toISOString(), status: "triaging", attempts: 0 };
     items.unshift(item);
-    save();
+    persist();
     send(res, 202, { accepted: true });
-    void forward(item);
+    void runTriage(item);
+  }
+
+  async function decide(req: IncomingMessage, res: ServerResponse, id: string, action: string): Promise<void> {
+    // Another website open in the same browser must not be able to approve a reply.
+    const origin = req.headers.origin;
+    if (origin && origin !== `http://${req.headers.host}`) return send(res, 403, { error: "Cross-origin request" });
+
+    const form = new URLSearchParams((await readBody(req)) ?? "");
+    const item = items.find((r) => encodeURIComponent(r.id) === id);
+    if (!item) return send(res, 404, { error: "Not found" });
+    if (item.status !== "review" && item.status !== "failed") return send(res, 409, { error: `Request is ${item.status}` });
+
+    if (action === "reject") {
+      item.status = "rejected";
+    } else {
+      const reply = form.get("reply")?.trim();
+      if (!reply) return send(res, 400, { error: "Reply is empty" });
+      Object.assign(item, { reply, status: "sending", attempts: 0 });
+      void deliver(item);
+    }
+    persist();
+    res.writeHead(303, { location: "/" });
+    res.end();
   }
 
   return createServer((req, res) => {
+    // Refuse other host names, which blocks DNS rebinding against a local server.
+    if (!/^(127\.0\.0\.1|localhost)(:\d+)?$/.test(req.headers.host ?? "")) return send(res, 403, { error: "Unknown host" });
+
+    const fail = (error: unknown) => {
+      console.error(error);
+      if (!res.headersSent) send(res, 500, { error: "Internal error" });
+    };
     const route = `${req.method} ${req.url}`;
+    const decision = route.match(/^POST \/requests\/([^/]+)\/(approve|reject)$/);
+
     if (route === "POST /webhooks/requests") {
-      receive(req, res).catch((error) => {
-        console.error(error);
-        if (!res.headersSent) send(res, 500, { error: "Internal error" });
-      });
+      receive(req, res).catch(fail);
+    } else if (decision) {
+      decide(req, res, decision[1], decision[2]).catch(fail);
     } else if (route === "GET /api/requests") {
-      send(res, 200, items);
+      send(res, 200, items.map(({ embedding, ...rest }) => rest));
     } else if (route === "GET /") {
       res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
       res.end(renderDashboard(items));

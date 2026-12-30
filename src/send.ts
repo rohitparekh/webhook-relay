@@ -8,7 +8,11 @@ if (!WEBHOOK_SECRET) {
   process.exit(1);
 }
 
-const body = JSON.stringify({ title: "Export invoices to CSV", requester: "Sample Customer" });
+const body = JSON.stringify({
+  title: process.argv[2] ?? "Export invoices to CSV",
+  requester: "Sample Customer",
+  description: "We need to download our monthly invoices for our accountant.",
+});
 const response = await fetch(`http://127.0.0.1:${PORT}/webhooks/requests`, {
   method: "POST",
   headers: { "x-signature-256": sign(WEBHOOK_SECRET, body), "x-delivery-id": randomUUID() },

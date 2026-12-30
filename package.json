@@ -1,13 +1,16 @@
 {
   "name": "webhook-relay",
   "version": "1.0.0",
-  "description": "Receives signed webhooks, forwards them to a chat tool with retries, and shows their status.",
+  "description": "Request-to-automation assistant: signed webhooks, AI triage with tools, human approval, delivery retries and an MCP server.",
   "type": "module",
   "private": true,
-  "engines": { "node": ">=23.6" },
+  "engines": {
+    "node": ">=23.6"
+  },
   "scripts": {
     "start": "node src/main.ts",
     "send": "node src/send.ts",
-    "test": "node --test test/*.test.ts"
+    "test": "node --test test/*.test.ts",
+    "mcp": "node src/mcp.ts"
   }
 }
